@@ -18,7 +18,6 @@ public class MobPerch extends Module {
     private final Setting<Set<EntityType<?>>> entities = sg.add(new EntityTypeListSetting.Builder()
         .name("entities")
         .description("Loại quái vật cần bay lên đầu và đứng trên.")
-        .defaultValue(EntityType.ZOMBIE)
         .build());
 
     private final Setting<Double> scanRange = sg.add(new DoubleSetting.Builder()
