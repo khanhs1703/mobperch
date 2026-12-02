@@ -24,10 +24,78 @@ public class MobPerch extends Module {
         .description("Loại quái vật cần bay lên đầu và đứng trên.")
         .build());
 
+    public enum Priority {
+        LowestDistance, HighestDistance, LowestHealth, HighestHealth, ClosestAngle
+    }
+
+    private final Setting<Priority> priority = sg.add(new EnumSetting.Builder<Priority>()
+        .name("priority")
+        .description("Cách chọn con quái tiếp theo (giống Kill Aura).")
+        .defaultValue(Priority.LowestDistance)
+        .build());
+
+    public enum Mode {
+        Scan, Area
+    }
+
+    private final Setting<Mode> mode = sg.add(new EnumSetting.Builder<Mode>()
+        .name("mode")
+        .description("Scan: quét quái quanh bạn. Area: chỉ săn quái trong vùng tâm + bán kính.")
+        .defaultValue(Mode.Scan)
+        .build());
+
+    private final Setting<Double> centerX = sg.add(new DoubleSetting.Builder()
+        .name("center-x").description("Tọa độ X của tâm vùng.")
+        .defaultValue(0).noSlider()
+        .visible(() -> mode.get() == Mode.Area)
+        .build());
+
+    private final Setting<Double> centerY = sg.add(new DoubleSetting.Builder()
+        .name("center-y").description("Tọa độ Y của tâm vùng.")
+        .defaultValue(64).noSlider()
+        .visible(() -> mode.get() == Mode.Area)
+        .build());
+
+    private final Setting<Double> centerZ = sg.add(new DoubleSetting.Builder()
+        .name("center-z").description("Tọa độ Z của tâm vùng.")
+        .defaultValue(0).noSlider()
+        .visible(() -> mode.get() == Mode.Area)
+        .build());
+
+    private final Setting<Boolean> setCenterHere = sg.add(new BoolSetting.Builder()
+        .name("set-center-to-me")
+        .description("Bật lên để lấy vị trí hiện tại của bạn làm tâm vùng (tự tắt sau khi lấy).")
+        .defaultValue(false)
+        .visible(() -> mode.get() == Mode.Area)
+        .onChanged(v -> {
+            if (v && mc.player != null) {
+                this.centerX.set(Math.floor(mc.player.getX() * 10) / 10.0);
+                this.centerY.set(Math.floor(mc.player.getY() * 10) / 10.0);
+                this.centerZ.set(Math.floor(mc.player.getZ() * 10) / 10.0);
+            }
+            if (v) this.setCenterHere.set(false);
+        })
+        .build());
+
+    private final Setting<Double> radius = sg.add(new DoubleSetting.Builder()
+        .name("radius")
+        .description("Bán kính vùng săn quanh tâm.")
+        .defaultValue(20).min(1).sliderMax(100)
+        .visible(() -> mode.get() == Mode.Area)
+        .build());
+
+    private final Setting<Boolean> ignoreHeight = sg.add(new BoolSetting.Builder()
+        .name("ignore-height")
+        .description("Chỉ tính bán kính theo chiều ngang (vùng hình trụ, bỏ qua độ cao).")
+        .defaultValue(false)
+        .visible(() -> mode.get() == Mode.Area)
+        .build());
+
     private final Setting<Double> scanRange = sg.add(new DoubleSetting.Builder()
         .name("scan-range")
         .description("Phạm vi quét tìm quái mới.")
         .defaultValue(64).min(5).sliderMax(200)
+        .visible(() -> mode.get() == Mode.Scan)
         .build());
 
     private final Setting<Double> hoverOffset = sg.add(new DoubleSetting.Builder()
@@ -60,6 +128,18 @@ public class MobPerch extends Module {
         .defaultValue(10).min(1).sliderMax(60)
         .build());
 
+    private final Setting<Boolean> switchOnTeleport = sg.add(new BoolSetting.Builder()
+        .name("switch-on-teleport")
+        .description("Mục tiêu dịch chuyển tức thời (như Enderman) thì đổi sang con khác theo priority.")
+        .defaultValue(true)
+        .build());
+
+    private final Setting<Double> teleportDistance = sg.add(new DoubleSetting.Builder()
+        .name("teleport-distance")
+        .description("Quái nhảy xa hơn số block này trong 1 tick thì tính là dịch chuyển.")
+        .defaultValue(4).min(1.5).sliderMax(20)
+        .build());
+
     private final Setting<Boolean> chat = sg.add(new BoolSetting.Builder()
         .name("chat-info")
         .description("Báo trong chat khi đổi mục tiêu.")
@@ -67,6 +147,7 @@ public class MobPerch extends Module {
         .build());
 
     private LivingEntity target;
+    private Vec3 lastTargetPos;
     private final Map<Integer, Long> skipped = new HashMap<>();
     private long tick = 0;
     private int blockedCount = 0;
@@ -94,6 +175,20 @@ public class MobPerch extends Module {
             switchTarget(false);
             if (target == null) return;
         }
+
+        // Mục tiêu vừa dịch chuyển (Enderman...)? Đổi con khác theo priority.
+        if (switchOnTeleport.get() && lastTargetPos != null
+            && target.position().distanceTo(lastTargetPos) > teleportDistance.get()) {
+            LivingEntity old = target;
+            switchTarget(true);
+            if (target == null) {
+                // Không còn con nào khác: quay lại bám con vừa dịch chuyển
+                skipped.remove(old.getId());
+                target = old;
+                resetCounters();
+            }
+        }
+        lastTargetPos = target.position();
 
         Vec3 goal = goalOf(target);
         Vec3 diff = goal.subtract(mc.player.position());
@@ -137,6 +232,7 @@ public class MobPerch extends Module {
         blockedCount = 0;
         stuckCount = 0;
         lastDist = Double.MAX_VALUE;
+        lastTargetPos = target != null ? target.position() : null;
     }
 
     private Vec3 goalOf(Entity e) {
@@ -148,15 +244,40 @@ public class MobPerch extends Module {
         return hit.getType() == HitResult.Type.MISS;
     }
 
+    // Quái có nằm trong vùng săn không? (slack: nới thêm để không bỏ con đang bám)
+    private boolean inZone(Entity e, double slack) {
+        if (mode.get() == Mode.Scan) {
+            return e.distanceTo(mc.player) <= scanRange.get() + slack;
+        }
+        double dx = e.getX() - centerX.get();
+        double dz = e.getZ() - centerZ.get();
+        double dy = ignoreHeight.get() ? 0 : e.getY() - centerY.get();
+        return Math.sqrt(dx * dx + dy * dy + dz * dz) <= radius.get();
+    }
+
     private boolean isValid(LivingEntity e) {
         return e != null && e.isAlive() && !e.isRemoved()
-            && e.distanceTo(mc.player) <= scanRange.get() + 16
+            && inZone(e, 16)
             && !skipped.containsKey(e.getId());
+    }
+
+    private double score(LivingEntity le, double dist) {
+        switch (priority.get()) {
+            case HighestDistance: return -dist;
+            case LowestHealth: return le.getHealth();
+            case HighestHealth: return -le.getHealth();
+            case ClosestAngle: {
+                Vec3 look = mc.player.getLookAngle();
+                Vec3 dir = le.getEyePosition().subtract(mc.player.getEyePosition()).normalize();
+                return Math.acos(Math.max(-1, Math.min(1, look.dot(dir))));
+            }
+            default: return dist; // LowestDistance
+        }
     }
 
     private LivingEntity findTarget() {
         LivingEntity best = null;
-        double bestDist = Double.MAX_VALUE;
+        double bestScore = Double.MAX_VALUE;
 
         for (Entity e : mc.level.entitiesForRendering()) {
             if (!(e instanceof LivingEntity le) || e == mc.player) continue;
@@ -164,12 +285,15 @@ public class MobPerch extends Module {
             if (!le.isAlive() || skipped.containsKey(e.getId())) continue;
 
             double d = e.distanceTo(mc.player);
-            if (d > scanRange.get() || d >= bestDist) continue;
+            if (!inZone(e, 0)) continue;
 
             if (requireLos.get() && !isClear(mc.player.getEyePosition(), goalOf(le))) continue;
 
+            double sc = score(le, d);
+            if (sc >= bestScore) continue;
+
             best = le;
-            bestDist = d;
+            bestScore = sc;
         }
         return best;
     }
